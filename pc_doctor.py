@@ -1,4 +1,5 @@
 import tkinter as tk
+import smart_probe
 from tkinter import ttk, filedialog, messagebox
 import subprocess, json, threading, queue, platform, datetime, html, sys, base64
 
@@ -12,7 +13,7 @@ def ps(script):
 
 SCRIPTS={
 'Hardware': r'''$c=Get-CimInstance Win32_ComputerSystem; $o=Get-CimInstance Win32_OperatingSystem; $p=Get-CimInstance Win32_Processor; $b=Get-CimInstance Win32_BaseBoard; [pscustomobject]@{Computador=$c.Name; Fabricante=$c.Manufacturer; Modelo=$c.Model; Windows=$o.Caption; CPU=($p.Name -join '; '); RAM_GB=[math]::Round($c.TotalPhysicalMemory/1GB,2); RAM_Livre_GB=[math]::Round($o.FreePhysicalMemory/1MB,2); PlacaMae=($b.Product -join '; '); BIOS=(Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion; UltimaInicializacao=$o.LastBootUpTime.ToString('yyyy-MM-dd HH:mm:ss')} | ConvertTo-Json -Depth 4''',
-'Armazenamento': r'''$d=@(Get-PhysicalDisk | ForEach-Object { $disk=$_; $r=$null; $err=$null; try {$r=$disk | Get-StorageReliabilityCounter -ErrorAction Stop} catch {$err=$_.Exception.Message}; [pscustomobject]@{Modelo=$disk.FriendlyName; Tipo=[string]$disk.MediaType; Barramento=[string]$disk.BusType; Capacidade_GB=[math]::Round($disk.Size/1GB,2); Estado=[string]$disk.HealthStatus; Operacao=($disk.OperationalStatus -join ', '); Temperatura=$r.Temperature; DesgastePercentual=$r.Wear; HorasLigado=$r.PowerOnHours; ErrosLeituraNaoCorrigidos=$r.ReadErrorsUncorrected; ErrosGravacaoNaoCorrigidos=$r.WriteErrorsUncorrected; Limitacao=$err} }); $v=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,VolumeName,@{n='Total_GB';e={[math]::Round($_.Size/1GB,2)}},@{n='Livre_GB';e={[math]::Round($_.FreeSpace/1GB,2)}}); [pscustomobject]@{Discos=$d; Volumes=$v} | ConvertTo-Json -Depth 6''',
+'Armazenamento': r'''$d=@(Get-PhysicalDisk | ForEach-Object { $disk=$_; $r=$null; $err=$null; try {$r=$disk | Get-StorageReliabilityCounter -ErrorAction Stop} catch {$err=$_.Exception.Message}; [pscustomobject]@{Modelo=$disk.FriendlyName; Serial=$disk.SerialNumber; Tipo=[string]$disk.MediaType; Barramento=[string]$disk.BusType; Capacidade_GB=[math]::Round($disk.Size/1GB,2); Estado=[string]$disk.HealthStatus; Operacao=($disk.OperationalStatus -join ', '); Temperatura=$r.Temperature; DesgastePercentual=$r.Wear; HorasLigado=$r.PowerOnHours; ErrosLeituraNaoCorrigidos=$r.ReadErrorsUncorrected; ErrosGravacaoNaoCorrigidos=$r.WriteErrorsUncorrected; Limitacao=$err} }); $v=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,VolumeName,@{n='Total_GB';e={[math]::Round($_.Size/1GB,2)}},@{n='Livre_GB';e={[math]::Round($_.FreeSpace/1GB,2)}}); [pscustomobject]@{Discos=$d; Volumes=$v} | ConvertTo-Json -Depth 6''',
 'Desligamentos': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Id=41,6008,1074,1001}; try {$e=@(Get-WinEvent -FilterHashtable $h -MaxEvents 300 -ErrorAction Stop | Where-Object {($_.Id -eq 41 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') -or ($_.Id -eq 1074 -and $_.ProviderName -eq 'User32') -or ($_.Id -eq 1001 -and $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck')} | Select-Object @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
 'Erros do Windows': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Level=1,2,3}; try {$e=@(Get-WinEvent -FilterHashtable $h -MaxEvents 300 -ErrorAction Stop | Select-Object @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,LevelDisplayName,Level,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
 'Erros de disco': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Level=1,2,3}; try {$e=@(Get-WinEvent -FilterHashtable $h -ErrorAction Stop | Where-Object {$_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|storahci|stornvme|storport|Microsoft-Windows-StorPort|iaStor.*|volmgr)$'} | Select-Object -First 300 @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,LevelDisplayName,Level,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
@@ -32,6 +33,10 @@ def rows(v):
 def number(v):
     try: return float(v)
     except (TypeError,ValueError): return None
+def low_space(d):
+    total=number(d.get('Total_GB'));free=number(d.get('Livre_GB'))
+    return bool(total and free is not None and (free/total<.10 or free<5))
+
 def evaluate(name,item):
     if item is None: return ('Aguardando','Execute o diagnóstico.','')
     if not item['ok']: return ('Indisponível','Não foi possível consultar este módulo.','Tente executar como administrador. Isso não comprova defeito.')
@@ -42,30 +47,50 @@ def evaluate(name,item):
         missing=[k for k in ['Processadores','Memorias','PlacasDeVideo','PlacasMae','Discos'] if not rows((v or {}).get(k))]
         return ('Indisponível' if missing else 'OK','Inventário parcial: '+', '.join(missing) if missing else 'Componentes identificados.','Fabricantes e modelos dependem dos dados do firmware e dos drivers.')
     if name=='Armazenamento':
-        disks=rows((v or {}).get('Discos')); critical=[]; warn=[]; unknown=[]
+        if not isinstance(v,dict):return ('Indisponível','Não foi possível verificar os discos.','Execute como administrador.')
+        disks=rows(v.get('Discos')); critical=[]; warn=[]; unknown=[]; checked=0
         for d in disks:
             model=d.get('Modelo') or 'Disco'
+            sm=d.get('SMART') or {}
+            st=sm.get('EstadoSMART')
             state=str(d.get('Estado') or '').lower()
-            wear=number(d.get('DesgastePercentual')); read=number(d.get('ErrosLeituraNaoCorrigidos')); write=number(d.get('ErrosGravacaoNaoCorrigidos')); temp=number(d.get('Temperatura'))
-            if state=='unhealthy' or (wear is not None and wear>=100): critical.append(model)
-            elif state=='warning' or (wear is not None and wear>=90) or any(x is not None and x>0 for x in [read,write]) or (temp is not None and temp>=70): warn.append(model)
-            if state!='healthy' or d.get('Limitacao') or temp is None or temp<=0 or any(x is None for x in [read,write]) or (str(d.get('Tipo')).upper()=='SSD' and wear is None): unknown.append(model)
-        if critical:return ('Crítico','Alerta grave de armazenamento: '+', '.join(critical),'Faça backup e procure avaliação técnica.')
-        if warn:return ('Atenção','Indicadores de armazenamento precisam de análise: '+', '.join(warn),'Faça backup e verifique o disco; limites variam por modelo.')
-        if not disks or unknown:return ('Indisponível','Saúde detalhada não confirmada para todos os discos.','Use diagnóstico do fabricante ou SMART complementar.')
-        return ('OK','Sem alertas nos indicadores disponíveis de '+str(len(disks))+' disco(s).','Isso não garante ausência de falhas.')
+            wear=number(sm.get('DesgastePercentual') if sm.get('DesgastePercentual') is not None else d.get('DesgastePercentual'))
+            read=number(d.get('ErrosLeituraNaoCorrigidos')); write=number(d.get('ErrosGravacaoNaoCorrigidos'))
+            temp=number(sm.get('Temperatura') if sm.get('Temperatura') is not None else d.get('Temperatura'))
+            native_ok=state=='healthy' and not d.get('Limitacao') and temp is not None and temp>0 and all(x is not None for x in [read,write]) and (str(d.get('Tipo')).upper()!='SSD' or wear is not None)
+            if state=='unhealthy' or st=='Crítico' or (wear is not None and wear>=100):critical.append(model)
+            elif state=='warning' or st=='Atenção' or (wear is not None and wear>=90) or any(x is not None and x>0 for x in [read,write]) or (temp is not None and temp>=70):warn.append(model)
+            if st=='OK' or native_ok:checked+=1
+            elif st not in ('Crítico','Atenção'):unknown.append(model)
+        for sm in rows((v.get('SMART') or {}).get('Discos')):
+            if any(d.get('SMART') is sm or (d.get('SMART') and d['SMART'].get('Dispositivo')==sm.get('Dispositivo')) for d in disks):continue
+            label=sm.get('Modelo') or sm.get('Dispositivo') or 'Disco SMART'
+            if sm.get('EstadoSMART')=='Crítico':critical.append(label)
+            elif sm.get('EstadoSMART')=='Atenção':warn.append(label)
+        low=[str(d.get('DeviceID') or 'Unidade') for d in rows(v.get('Volumes')) if low_space(d)]
+        incomplete=' Alguns discos ainda não foram verificados integralmente.' if unknown or not disks else ''
+        if critical:return ('Crítico','Alerta grave no disco: '+', '.join(critical)+'.'+incomplete,'Faça backup e procure avaliação técnica.')
+        if warn:return ('Atenção','Alerta de saúde: '+', '.join(warn)+'.'+incomplete,'Faça backup e verifique o disco.')
+        if low:return ('Atenção','Pouco espaço livre em '+', '.join(low)+'.'+incomplete,'Libere espaço com segurança; isso não indica defeito físico.')
+        if not disks or unknown:return ('Indisponível','Não foi possível confirmar a saúde de todos os discos.','Execute como administrador e verifique os detalhes SMART.')
+        return ('OK',f'{checked} disco(s) sem alerta nos indicadores consultados.','Mantenha backups; SMART não garante ausência de falhas.')
     if not isinstance(v,list): return ('Indisponível','Não foi possível verificar os registros.','Repita a consulta.')
     events=rows(v)
     if name=='Desligamentos':
-        unexpected=sum(str(e.get('Id')) in ('41','6008') for e in events); blue=sum(str(e.get('Id'))=='1001' for e in events); normal=sum(str(e.get('Id'))=='1074' for e in events)
-        msg=f'{unexpected} registros de desligamento inesperado; {blue} registros de falha do sistema; {normal} desligamentos solicitados.'
-        return ('Atenção' if unexpected or blue else 'OK',msg,'Registros 41 e 6008 podem representar a mesma ocorrência; não indicam a causa. Investigue se recorrentes.' if unexpected or blue else 'Nenhum desligamento inesperado encontrado nos registros consultados.')
+        kernel=sum(str(e.get('Id'))=='41' for e in events)
+        improper=sum(str(e.get('Id'))=='6008' for e in events)
+        blue=sum(str(e.get('Id'))=='1001' for e in events)
+        normal=sum(str(e.get('Id'))=='1074' for e in events)
+        if kernel or improper or blue:
+            msg=f'{kernel} reinicializações após desligamento incorreto; {improper} registros adicionais de desligamento incorreto; {blue} falhas do sistema.'
+            return ('Atenção',msg,'Verifique se o PC desliga sozinho, trava ou reinicia. Se repetir, teste alimentação, temperatura e memória.')
+        return ('OK',f'Nenhum desligamento inesperado encontrado; {normal} desligamentos solicitados.','Nenhuma ação urgente por este histórico.')
     if name=='Erros de disco':
         severe=[e for e in events if str(e.get('Id'))=='7' and str(e.get('ProviderName','')).lower()=='disk']
         return ('Crítico' if severe else 'Atenção' if events else 'OK',f'{len(events)} registros de armazenamento encontrados.'+(' Há registros de bloco defeituoso.' if severe else ''),'Faça backup e investigue o armazenamento.' if events else 'Nenhum alerta de armazenamento nos registros consultados.')
     severe=[e for e in events if str(e.get('Level'))=='1' or ('whea' in str(e.get('ProviderName','')).lower() and str(e.get('Level'))=='2')]
     errors=[e for e in events if str(e.get('Level')) in ('1','2')]
-    return ('Atenção' if errors else 'OK',f'{len(errors)} erros ou eventos críticos e {len(events)-len(errors)} avisos.','Investigue eventos recorrentes ou recentes; um evento isolado não comprova defeito.' if events else 'Nenhum aviso ou erro encontrado na consulta.')
+    return ('Atenção' if errors else 'OK',f'{len(errors)} erros ou eventos críticos e {len(events)-len(errors)} avisos.'+(' Limite de 300 registros atingido.' if len(events)>=300 else ''),'Investigue eventos recorrentes ou recentes; um evento isolado não comprova defeito.' if events else 'Nenhum aviso ou erro encontrado na consulta.')
 def conclusion(data):
     results=[evaluate(k,data.get(k)) for k in SCRIPTS]
     states=[r[0] for r in results]
@@ -86,7 +111,7 @@ def inventory(v):
         output.append('')
     return '\n'.join(output)
 
-VERSION='0.3'
+VERSION='0.4'
 CHECKS=('Armazenamento','Desligamentos','Erros do Windows','Erros de disco')
 NAMES={'Processadores':'PROCESSADOR','Memorias':'MEMÓRIA RAM','PlacasDeVideo':'PLACA DE VÍDEO','PlacasMae':'PLACA-MÃE','Discos':'HD / SSD'}
 def clean(v):
@@ -107,7 +132,7 @@ def summary(data,busy=False):
     if not data:return 'Aguardando','Pronto para diagnosticar','Verifique a saúde dos discos e os registros de falhas.','Clique em Executar diagnóstico.'
     rs=[(k,evaluate(k,data.get(k))) for k in CHECKS]
     alerts=[(k,a) for k,a in rs if a[0] in ('Crítico','Atenção')]
-    incomplete=any(a[0] in ('Indisponível','Aguardando') for k,a in rs)
+    incomplete=any(a[0] in ('Indisponível','Aguardando') or 'não foram verificados integralmente' in a[1] for k,a in rs)
     if alerts:
         critical=any(a[0]=='Crítico' for k,a in alerts)
         worst=next((a for k,a in alerts if a[0]=='Crítico'),alerts[0][1])
@@ -225,15 +250,27 @@ class App(tk.Tk):
         elif name=='Armazenamento':
             for i,d in enumerate(rows(v.get('Discos')),1):
                 st,why,act=evaluate(name,{'ok':True,'value':{'Discos':[d]}})
-                f=self.card('DISCO '+str(i)+' • '+clean(d.get('Tipo')),clean(d.get('Modelo')),[('Capacidade',metric(d.get('Capacidade_GB'),'GiB')),('Interface',clean(d.get('Barramento'))),('Temperatura',metric(d.get('Temperatura'),'°C') if (number(d.get('Temperatura')) or 0)>0 else 'Não informado'),('Horas de uso',metric(d.get('HorasLigado'),'h'))])
+                sm=d.get('SMART') or {}
+                temp=sm.get('Temperatura') if sm.get('Temperatura') is not None else d.get('Temperatura')
+                hours=sm.get('HorasLigado') if sm.get('HorasLigado') is not None else d.get('HorasLigado')
+                f=self.card('DISCO '+str(i)+' • '+clean(d.get('Tipo')),clean(d.get('Modelo')),[('Capacidade',metric(d.get('Capacidade_GB'),'GiB')),('Interface',clean(d.get('Barramento'))),('Temperatura',metric(temp,'°C') if (number(temp) or 0)>0 else 'Não informado'),('Horas de uso',metric(hours,'h'))])
                 self.label(f,display_status(st)+' — '+why,12,COLORS[st],True)
+                if sm:self.smart_fields(f,sm)
+                else:self.label(f,'SMART não associado automaticamente a este disco. Confira os resultados abaixo.',10,MUTED)
                 self.label(f,act,11)
-                self.label(f,'Desgaste informado: '+metric(d.get('DesgastePercentual'),'%'),11,MUTED)
-                self.label(f,'Erros não corrigidos: leitura '+metric(d.get('ErrosLeituraNaoCorrigidos'))+' / gravação '+metric(d.get('ErrosGravacaoNaoCorrigidos')),10,MUTED)
+            for d in rows((v.get('SMART') or {}).get('Discos')):
+                if any(x.get('SMART') and x['SMART'].get('Dispositivo')==d.get('Dispositivo') for x in rows(v.get('Discos'))):continue
+                f=self.card('LEITURA SMART DIRETA',clean(d.get('Modelo') or d.get('Dispositivo')),[])
+                self.smart_fields(f,d)
+                self.label(f,'Disco identificado pela ferramenta SMART; vínculo com o inventário do Windows não confirmado.',10,MUTED)
+            if not rows((v.get('SMART') or {}).get('Discos')):
+                self.card('SMART','Leitura não disponível',[('Como resolver','Execute como administrador. Se persistir, verifique o controlador ou a ferramenta do fabricante.')])
             for d in rows(v.get('Volumes')):
+                low=low_space(d)
                 f=self.card('UNIDADE '+clean(d.get('DeviceID')),metric(d.get('Livre_GB'),'GiB')+' livres',[('Capacidade',metric(d.get('Total_GB'),'GiB'))])
                 total=number(d.get('Total_GB'));free=number(d.get('Livre_GB'))
                 if total and free is not None:self.meter(f,(total-free)/total*100,'Espaço utilizado')
+                if low:self.label(f,'ATENÇÃO — pouco espaço livre. Libere arquivos com segurança.',11,COLORS['Atenção'],True)
         else:
             groups={}
             for e in rows(v):
@@ -244,6 +281,21 @@ class App(tk.Tk):
             for (title,code,p),ev in sorted(groups.items(),key=lambda k:-len(k[1]))[:25]:
                 self.card(title,str(len(ev))+' registro(s)',[('Mais recente',clean(ev[0].get('Data'))),('Código',code)])
             if len(groups)>25:self.label(self.page,'Mais registros disponíveis nos detalhes técnicos.',10,MUTED,bg=BG)
+    def smart_fields(self,f,sm):
+        st=sm.get('EstadoSMART','Indisponível')
+        self.label(f,'SMART: '+display_status(st),16,COLORS[st],True)
+        if sm.get('SMART_Aprovado') is not None:
+            self.label(f,'Autodiagnóstico informado pelo disco: '+('aprovado' if sm['SMART_Aprovado'] else 'reprovado'),11)
+        if sm.get('LeituraParcial'):self.label(f,'Alguns comandos SMART não foram concluídos.',10,MUTED)
+        life=sm.get('VidaRestante')
+        if life is not None:
+            self.label(f,str(life)+'% de vida útil estimada',20,BLUE,True)
+            self.meter(f,life,'Vida restante estimada pelo desgaste')
+        else:self.label(f,'Vida útil estimada: não informada pelo disco.',11,MUTED)
+        for key,label,unit in [('Temperatura','Temperatura','°C'),('HorasLigado','Horas de funcionamento','h'),('Ciclos','Vezes ligado',''),('Realocados','Setores realocados',''),('Pendentes','Setores pendentes',''),('Incorrigiveis','Setores incorrigíveis',''),('ErrosMidiaNVMe','Erros de mídia NVMe','')]:
+            if sm.get(key) is not None:self.label(f,label+': '+metric(sm[key],unit),11,MUTED)
+        if st in ('Crítico','Atenção'):self.label(f,'Recomendação: faça backup e investigue o alerta.',11,COLORS[st],True)
+        elif st=='OK':self.label(f,'Nenhum alerta nos dados SMART disponíveis. Não é um teste completo de superfície.',10,MUTED)
     def meter(self,f,pct,title):
         pct=max(0,min(100,pct))
         self.label(f,title+': '+str(round(pct))+'%',10,MUTED)
@@ -255,7 +307,12 @@ class App(tk.Tk):
         def worker():
             for i,(name,script) in enumerate(SCRIPTS.items(),1):
                 self.q.put(('status',f'Verificando {name} ({i}/{len(SCRIPTS)})...'))
-                try:item={'ok':True,'value':ps(script.replace('DAYS',str(self.period)))}
+                try:
+                    value=ps(script.replace('DAYS',str(self.period)))
+                    if name=='Armazenamento':
+                        self.q.put(('status','Consultando SMART diretamente nos discos...'))
+                        value=smart_probe.attach(value,smart_probe.collect())
+                    item={'ok':True,'value':value}
                 except Exception as e:item={'ok':False,'value':str(e)}
                 self.q.put(('data',name,item))
             self.q.put(('done',))
@@ -306,6 +363,9 @@ def self_test():
     assert evaluate('Desligamentos',{'ok':True,'value':[{'Id':1074}]})[0]=='OK'
     assert evaluate('Desligamentos',{'ok':True,'value':[{'Id':41}]})[0]=='Atenção'
     assert evaluate('Armazenamento',{'ok':True,'value':{'Discos':[{'Estado':'Healthy'}]}})[0]=='Indisponível'
+    smart_probe.self_test()
+    assert low_space({'Total_GB':223.57,'Livre_GB':17.75})
+    assert evaluate('Armazenamento',{'ok':True,'value':{'Discos':[{'Estado':'Healthy','SMART':{'EstadoSMART':'OK'}}]}})[0]=='OK'
     assert clean('0000')=='Não informado'
     assert summary({},True)[0]=='Aguardando'
     if platform.system()=='Windows':
