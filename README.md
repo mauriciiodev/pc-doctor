@@ -1,6 +1,6 @@
 # PC Doctor | Advanced Diagnostics
 
-## v0.4 — Windows 10/11
+## v0.5 — Windows 10/11
 
 Ferramenta portátil de triagem técnica em português, com interface escura, diagnóstico interpretado e inventário de componentes. Somente leitura.
 
@@ -17,6 +17,11 @@ Abra [Actions](https://github.com/mauriciiodev/pc-doctor/actions), selecione uma
 - Aviso de pouco espaço livre (menos de 10% ou menos de 5 GiB).
 - Histórico separado de eventos 41, 6008 e 1001; eventos de disco e do sistema.
 - Detalhes técnicos e exportação HTML local.
+- Relatório para cliente separado, em linguagem simples, com campos opcionais de identificação do atendimento e impressão ou salvamento em PDF pelo navegador. Não inclui registros técnicos brutos, números de série ou nome do computador.
+
+### Relatórios
+
+Depois de concluir o diagnóstico, escolha **Relatório técnico** para exportar os dados detalhados ou **Relatório para cliente** para gerar um resumo com situação geral, verificações e recomendações. O resumo é salvo como HTML local e aberto no navegador; use **Imprimir / Salvar PDF** para gerar um PDF ou imprimir. Revise os dados de atendimento antes de entregar ao cliente.
 
 ### Limitações
 
