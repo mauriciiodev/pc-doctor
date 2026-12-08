@@ -1,12 +1,12 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import subprocess, json, threading, queue, platform, datetime, shutil, os, html
+import subprocess, json, threading, queue, platform, datetime, html, sys, base64
 
 BG='#090c12'; PANEL='#151b25'; TEXT='#e5edf6'; MUTED='#9aaabd'; BLUE='#39bdf8'
 
 def ps(script):
     if platform.system()!='Windows': raise RuntimeError('Consulta disponivel somente no Windows.')
-    p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command', '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference="Stop"; '+script],capture_output=True,encoding='utf-8',errors='replace',timeout=70,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',base64.b64encode(('[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference="Stop"; '+script).encode('utf-16-le')).decode('ascii')],capture_output=True,encoding='utf-8',errors='replace',timeout=70,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if p.returncode: raise RuntimeError(p.stderr.strip() or 'Falha na consulta')
     return json.loads(p.stdout.strip() or 'null')
 
@@ -15,7 +15,8 @@ SCRIPTS={
 'Armazenamento': r'''$d=@(Get-PhysicalDisk | ForEach-Object { $disk=$_; $r=$null; $err=$null; try {$r=$disk | Get-StorageReliabilityCounter -ErrorAction Stop} catch {$err=$_.Exception.Message}; [pscustomobject]@{Modelo=$disk.FriendlyName; Tipo=[string]$disk.MediaType; Barramento=[string]$disk.BusType; Capacidade_GB=[math]::Round($disk.Size/1GB,2); Estado=[string]$disk.HealthStatus; Operacao=($disk.OperationalStatus -join ', '); Temperatura=$r.Temperature; DesgastePercentual=$r.Wear; HorasLigado=$r.PowerOnHours; ErrosLeituraNaoCorrigidos=$r.ReadErrorsUncorrected; ErrosGravacaoNaoCorrigidos=$r.WriteErrorsUncorrected; Limitacao=$err} }); $v=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,VolumeName,@{n='Total_GB';e={[math]::Round($_.Size/1GB,2)}},@{n='Livre_GB';e={[math]::Round($_.FreeSpace/1GB,2)}}); [pscustomobject]@{Discos=$d; Volumes=$v} | ConvertTo-Json -Depth 6''',
 'Desligamentos': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Id=41,6008,1074,1001}; try {$e=@(Get-WinEvent -FilterHashtable $h -MaxEvents 300 -ErrorAction Stop | Where-Object {($_.Id -eq 41 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power') -or ($_.Id -eq 6008 -and $_.ProviderName -eq 'EventLog') -or ($_.Id -eq 1074 -and $_.ProviderName -eq 'User32') -or ($_.Id -eq 1001 -and $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck')} | Select-Object @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
 'Erros do Windows': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Level=1,2,3}; try {$e=@(Get-WinEvent -FilterHashtable $h -MaxEvents 300 -ErrorAction Stop | Select-Object @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,LevelDisplayName,Level,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
-'Erros de disco': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Level=1,2,3}; $e=@(); try {$e=@(Get-WinEvent -FilterHashtable $h -ErrorAction Stop | Where-Object {$_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|storahci|stornvme|storport|Microsoft-Windows-StorPort|iaStor.*|volmgr)
+'Erros de disco': r'''$h=@{LogName='System';StartTime=(Get-Date).AddDays(-DAYS);Level=1,2,3}; try {$e=@(Get-WinEvent -FilterHashtable $h -ErrorAction Stop | Where-Object {$_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|storahci|stornvme|storport|Microsoft-Windows-StorPort|iaStor.*|volmgr)$'} | Select-Object -First 300 @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,LevelDisplayName,Level,Message)} catch {if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){$e=@()}else{throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
+'Componentes': r'''$cpu=@(Get-CimInstance Win32_Processor | Select-Object Manufacturer,Name,NumberOfCores,NumberOfLogicalProcessors); $ram=@(Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,PartNumber,DeviceLocator,@{n='Capacidade_GB';e={[math]::Round($_.Capacity/1GB,2)}},Speed,ConfiguredClockSpeed); $gpu=@(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,VideoProcessor,DriverVersion); $board=@(Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer,Product,Version); $disk=@(Get-CimInstance Win32_DiskDrive | Select-Object Manufacturer,Model,InterfaceType,@{n='Capacidade_GB';e={[math]::Round($_.Size/1GB,2)}}); [pscustomobject]@{Processadores=$cpu; Memorias=$ram; PlacasDeVideo=$gpu; PlacasMae=$board; Discos=$disk} | ConvertTo-Json -Depth 6'''
 }
 
 def pretty(value):
@@ -48,11 +49,12 @@ def evaluate(name,item):
             wear=number(d.get('DesgastePercentual')); read=number(d.get('ErrosLeituraNaoCorrigidos')); write=number(d.get('ErrosGravacaoNaoCorrigidos')); temp=number(d.get('Temperatura'))
             if state=='unhealthy' or (wear is not None and wear>=100): critical.append(model)
             elif state=='warning' or (wear is not None and wear>=90) or any(x is not None and x>0 for x in [read,write]) or (temp is not None and temp>=70): warn.append(model)
-            if state!='healthy' or d.get('Limitacao') or any(x is None for x in [read,write,temp]) or (str(d.get('Tipo')).upper()=='SSD' and wear is None): unknown.append(model)
+            if state!='healthy' or d.get('Limitacao') or temp is None or temp<=0 or any(x is None for x in [read,write]) or (str(d.get('Tipo')).upper()=='SSD' and wear is None): unknown.append(model)
         if critical:return ('Crítico','Alerta grave de armazenamento: '+', '.join(critical),'Faça backup e procure avaliação técnica.')
         if warn:return ('Atenção','Indicadores de armazenamento precisam de análise: '+', '.join(warn),'Faça backup e verifique o disco; limites variam por modelo.')
         if not disks or unknown:return ('Indisponível','Saúde detalhada não confirmada para todos os discos.','Use diagnóstico do fabricante ou SMART complementar.')
         return ('OK','Sem alertas nos indicadores disponíveis de '+str(len(disks))+' disco(s).','Isso não garante ausência de falhas.')
+    if not isinstance(v,list): return ('Indisponível','Não foi possível verificar os registros.','Repita a consulta.')
     events=rows(v)
     if name=='Desligamentos':
         unexpected=sum(str(e.get('Id')) in ('41','6008') for e in events); blue=sum(str(e.get('Id'))=='1001' for e in events); normal=sum(str(e.get('Id'))=='1074' for e in events)
@@ -63,7 +65,7 @@ def evaluate(name,item):
         return ('Crítico' if severe else 'Atenção' if events else 'OK',f'{len(events)} registros de armazenamento encontrados.'+(' Há registros de bloco defeituoso.' if severe else ''),'Faça backup e investigue o armazenamento.' if events else 'Nenhum alerta de armazenamento nos registros consultados.')
     severe=[e for e in events if str(e.get('Level'))=='1' or ('whea' in str(e.get('ProviderName','')).lower() and str(e.get('Level'))=='2')]
     errors=[e for e in events if str(e.get('Level')) in ('1','2')]
-    return ('Atenção' if events else 'OK',f'{len(events)} avisos ou erros; {len(errors)} erros/críticos; {len(severe)} registros prioritários.','Investigue eventos recorrentes ou recentes; um evento isolado não comprova defeito.' if events else 'Nenhum aviso ou erro encontrado na consulta.')
+    return ('Atenção' if errors else 'OK',f'{len(errors)} erros ou eventos críticos e {len(events)-len(errors)} avisos.','Investigue eventos recorrentes ou recentes; um evento isolado não comprova defeito.' if events else 'Nenhum aviso ou erro encontrado na consulta.')
 def conclusion(data):
     results=[evaluate(k,data.get(k)) for k in SCRIPTS]
     states=[r[0] for r in results]
@@ -84,149 +86,236 @@ def inventory(v):
         output.append('')
     return '\n'.join(output)
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__(); self.title('PC Doctor | Advanced Diagnostics'); self.geometry('1100x720'); self.minsize(850,550); self.configure(bg=BG); self.data={}; self.q=queue.Queue(); self.busy=False; self.days=tk.StringVar(value='30'); self.current='Visão geral'; self.detail=False
-        side=tk.Frame(self,bg=PANEL,width=220); side.pack(side='left',fill='y'); side.pack_propagate(False)
-        tk.Label(side,text='PC DOCTOR',font=('Segoe UI',19,'bold'),fg=BLUE,bg=PANEL).pack(pady=(30,2)); tk.Label(side,text='ADVANCED DIAGNOSTICS',fg=MUTED,bg=PANEL,font=('Segoe UI',9)).pack(pady=(0,28))
-        for name in ['Visão geral',*SCRIPTS]:
-            tk.Button(side,text=name,anchor='w',padx=18,pady=10,bg=PANEL,fg=TEXT,activebackground='#233346',activeforeground=BLUE,bd=0,font=('Segoe UI',11),command=lambda n=name:self.show(n)).pack(fill='x',padx=8)
-        tk.Label(side,text='v0.2 | Somente leitura',bg=PANEL,fg=MUTED).pack(side='bottom',pady=20)
-        main=tk.Frame(self,bg=BG); main.pack(side='left',fill='both',expand=True,padx=25,pady=25)
-        bar=tk.Frame(main,bg=BG); bar.pack(fill='x'); self.heading=tk.Label(bar,text='',bg=BG,fg=TEXT,font=('Segoe UI',24,'bold')); self.heading.pack(side='left')
-        tk.Button(bar,text='Exportar HTML',command=self.export,bg=PANEL,fg=TEXT,bd=0,padx=12,pady=8).pack(side='right',padx=4)
-        controls=tk.Frame(main,bg=BG); controls.pack(fill='x',pady=15); tk.Label(controls,text='Período de eventos (dias):',bg=BG,fg=MUTED).pack(side='left'); ttk.Combobox(controls,textvariable=self.days,values=['7','15','30','90'],state='readonly',width=5).pack(side='left',padx=8); self.scan=tk.Button(controls,text='Executar diagnóstico',command=self.start,bg=BLUE,fg=BG,bd=0,padx=15,pady=8,font=('Segoe UI',10,'bold')); self.scan.pack(side='right'); tk.Button(controls,text='Detalhes técnicos',command=self.toggle,bg=PANEL,fg=TEXT,bd=0,padx=10,pady=8).pack(side='right',padx=8)
-        self.status=tk.Label(main,text='Pronto para coletar dados reais.',bg=BG,fg=MUTED,anchor='w'); self.status.pack(fill='x',pady=(0,8)); self.cards=tk.Frame(main,bg=BG); self.cards.pack(fill='x'); body=tk.Frame(main,bg=PANEL); body.pack(fill='both',expand=True,pady=(12,0)); scroll=tk.Scrollbar(body); scroll.pack(side='right',fill='y'); self.out=tk.Text(body,bg=PANEL,fg=TEXT,font=('Consolas',11),wrap='word',bd=0,padx=15,pady=15,yscrollcommand=scroll.set); self.out.pack(fill='both',expand=True); scroll.config(command=self.out.yview); self.show(self.current); self.after(100,self.poll)
-    def toggle(self):
-        self.detail=not self.detail; self.show(self.current)
-    def show(self,name):
-        self.current=name; self.heading.config(text=name)
-        for w in self.cards.winfo_children(): w.destroy()
-        if name=='Visão geral':
-            state,title=conclusion(self.data)
-            tk.Label(self.cards,text=title,bg=BG,fg=COLORS[state],font=('Segoe UI',18,'bold'),wraplength=730,justify='left').grid(row=0,column=0,columnspan=3,sticky='w',pady=8)
-            for i,key in enumerate(SCRIPTS):
-                st,msg,advice=evaluate(key,self.data.get(key)); f=tk.Frame(self.cards,bg=PANEL); f.grid(row=1+i//3,column=i%3,sticky='ew',padx=4,pady=4); self.cards.columnconfigure(i%3,weight=1)
-                tk.Label(f,text=key,bg=PANEL,fg=MUTED,font=('Segoe UI',10)).pack(anchor='w',padx=10,pady=(8,0)); tk.Label(f,text=st,bg=PANEL,fg=COLORS[st],font=('Segoe UI',16,'bold')).pack(anchor='w',padx=10,pady=(0,8))
-            s='RESULTADO DO DIAGNÓSTICO INICIAL\n\n'
-            for key in SCRIPTS:
-                st,msg,advice=evaluate(key,self.data.get(key)); s+=f'{key} — {st}\n{msg}\n{advice}\n\n'
-            s+='A análise não substitui testes físicos. Eventos limitados a 300 por consulta; logs podem estar incompletos.'
-            if self.detail: s+='\n\nDADOS TÉCNICOS\n'+pretty(self.data)
-        else:
-            item=self.data.get(name); st,msg,advice=evaluate(name,item)
-            tk.Label(self.cards,text=st,bg=BG,fg=COLORS[st],font=('Segoe UI',18,'bold')).pack(anchor='w')
-            s=msg+'\n\n'+advice
-            if item and item['ok'] and name=='Componentes':s+='\n\n'+inventory(item['value'])
-            elif item and item['ok'] and name=='Hardware':s+='\n\n'+pretty(item['value'])
-            elif item and item['ok'] and name=='Armazenamento':
-                for d in rows((item['value'] or {}).get('Discos')):
-                    s+='\n\n'+str(d.get('Modelo') or 'Disco')+' — '+str(d.get('Tipo') or 'Tipo não informado')
-                    for k,label in [('Capacidade_GB','Capacidade (GiB)'),('Temperatura','Temperatura (°C)'),('DesgastePercentual','Desgaste informado (%)'),('HorasLigado','Horas de uso')]:s+='\n'+label+': '+pretty(d.get(k))
-            elif item and item['ok']:
-                for e in rows(item['value']):
-                    label={'41':'Desligamento inesperado','6008':'Desligamento incorreto','1074':'Desligamento solicitado','1001':'Registro de falha do sistema'}.get(str(e.get('Id')),'Evento do Windows') if name=='Desligamentos' else ('Evento de armazenamento' if name=='Erros de disco' else 'Aviso ou erro do sistema')
-                    s+='\n\n'+str(e.get('Data',''))+' — '+label+' (ID '+str(e.get('Id',''))+')'
-            if self.detail and item:s+='\n\nDETALHES TÉCNICOS\n'+pretty(item['value'])
-        self.out.config(state='normal'); self.out.delete('1.0','end'); self.out.insert('1.0',s); self.out.config(state='disabled')
-    def start(self):
-        if self.busy:return
-        self.busy=True; self.data={}; self.scan.config(state='disabled'); days=int(self.days.get()); self.period=days; self.started=datetime.datetime.now().isoformat(timespec='seconds'); self.show(self.current)
-        def run():
-            for name,script in SCRIPTS.items():
-                self.q.put(('status',name))
-                try: item={'ok':True,'value':ps(script.replace('DAYS',str(days)))}
-                except Exception as e: item={'ok':False,'value':str(e)}
-                self.q.put(('data',name,item))
-            self.q.put(('done',))
-        threading.Thread(target=run,daemon=True).start()
-    def poll(self):
-        try:
-            while True:
-                msg=self.q.get_nowait()
-                if msg[0]=='status': self.status.config(text='Consultando: '+msg[1])
-                elif msg[0]=='data': self.data[msg[1]]=msg[2]; self.show(self.current)
-                else: self.busy=False; self.show(self.current); self.scan.config(state='normal'); self.status.config(text='Coleta concluída. Consulte os módulos e eventuais limitações.')
-        except queue.Empty: pass
-        self.after(100,self.poll)
-    def export(self):
-        if self.busy or not self.data: messagebox.showinfo('PC Doctor','Conclua um diagnóstico primeiro.'); return
-        path=filedialog.asksaveasfilename(defaultextension='.html',filetypes=[('Relatório HTML','*.html')]);
-        if not path:return
-        try:
-            content='<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>PC Doctor</title><style>body{background:#090c12;color:#e5edf6;font:16px Segoe UI,sans-serif;max-width:1000px;margin:40px auto;padding:20px}h1,h2{color:#39bdf8}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#151b25;padding:20px}</style><h1>PC Doctor — Relatório técnico</h1><p>'+html.escape(self.started)+f' | Período: {self.period} dias</p><p>Diagnóstico inicial; até 300 eventos por consulta. Dados ausentes não comprovam saúde.</p>'
-            state,title=conclusion(self.data)
-            content+='<h2>'+html.escape(title)+'</h2>'
-            for name in SCRIPTS:
-                st,msg,advice=evaluate(name,self.data.get(name)); content+='<h3>'+html.escape(name+' — '+st)+'</h3><p>'+html.escape(msg+' '+advice)+'</p>'
-            for name,item in self.data.items(): content+='<h2>'+html.escape(name)+'</h2><pre>'+html.escape(('' if item['ok'] else 'Falha: ')+pretty(item['value']))+'</pre>'
-            with open(path,'w',encoding='utf-8') as f:f.write(content+'</html>')
-            messagebox.showinfo('PC Doctor','Relatório salvo.')
-        except OSError as e:messagebox.showerror('PC Doctor',str(e))
-
-if __name__=='__main__': App().mainloop()
-} | Select-Object -First 300 @{n='Data';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')}},Id,ProviderName,LevelDisplayName,Level,Message)} catch {if($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*'){throw}}; ConvertTo-Json -InputObject $e -Depth 4''',
-'Componentes': r'''$cpu=@(Get-CimInstance Win32_Processor | Select-Object Manufacturer,Name,NumberOfCores,NumberOfLogicalProcessors); $ram=@(Get-CimInstance Win32_PhysicalMemory | Select-Object Manufacturer,PartNumber,DeviceLocator,@{n='Capacidade_GB';e={[math]::Round($_.Capacity/1GB,2)}},Speed,ConfiguredClockSpeed); $gpu=@(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,VideoProcessor,DriverVersion); $board=@(Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer,Product,Version); $disk=@(Get-CimInstance Win32_DiskDrive | Select-Object Manufacturer,Model,InterfaceType,@{n='Capacidade_GB';e={[math]::Round($_.Size/1GB,2)}}); [pscustomobject]@{Processadores=$cpu; Memorias=$ram; PlacasDeVideo=$gpu; PlacasMae=$board; Discos=$disk} | ConvertTo-Json -Depth 6'''
-}
-
-def pretty(value):
-    if value is None: return 'Indisponivel'
-    if isinstance(value,dict): return '\n'.join(f'{k}: {pretty(v)}' for k,v in value.items())
-    if isinstance(value,list): return '\n\n'.join(pretty(v) for v in value) if value else 'Nenhum registro retornado.'
-    return str(value)
+VERSION='0.3'
+CHECKS=('Armazenamento','Desligamentos','Erros do Windows','Erros de disco')
+NAMES={'Processadores':'PROCESSADOR','Memorias':'MEMÓRIA RAM','PlacasDeVideo':'PLACA DE VÍDEO','PlacasMae':'PLACA-MÃE','Discos':'HD / SSD'}
+def clean(v):
+    s=str(v).strip() if v is not None else ''
+    if s.lower() in ('','0000','0','unknown','none','n/a','to be filled by o.e.m.','default string','system product name','system manufacturer','(standard disk drives)','unspecified'):
+        return 'Não informado'
+    return {'GenuineIntel':'Intel','AuthenticAMD':'AMD'}.get(s,s)
+def metric(v,unit=''):
+    return ('Não informado' if v is None or v=='' else str(v)+(' '+unit if unit else ''))
+def card_data(k,d):
+    if k=='Processadores': return clean(d.get('Name')),[('Fabricante',clean(d.get('Manufacturer'))),('Núcleos',metric(d.get('NumberOfCores'))),('Threads',metric(d.get('NumberOfLogicalProcessors')))]
+    if k=='Memorias': return metric(d.get('Capacidade_GB'),'GiB')+' de RAM',[('Fabricante',clean(d.get('Manufacturer'))),('Modelo',clean(d.get('PartNumber'))),('Slot',clean(d.get('DeviceLocator'))),('Velocidade',metric(d.get('ConfiguredClockSpeed') or d.get('Speed'),'MHz'))]
+    if k=='PlacasDeVideo':return clean(d.get('Name')),[('Fabricante informado',clean(d.get('AdapterCompatibility'))),('Driver',clean(d.get('DriverVersion')))]
+    if k=='PlacasMae':return clean(d.get('Product')),[('Fabricante',clean(d.get('Manufacturer'))),('Versão',clean(d.get('Version')))]
+    return clean(d.get('Model')),[('Fabricante informado',clean(d.get('Manufacturer'))),('Capacidade',metric(d.get('Capacidade_GB'),'GiB')),('Interface',clean(d.get('InterfaceType')))]
+def summary(data,busy=False):
+    if busy:return 'Aguardando','Analisando seu computador','A coleta está em andamento.',''
+    if not data:return 'Aguardando','Pronto para diagnosticar','Verifique a saúde dos discos e os registros de falhas.','Clique em Executar diagnóstico.'
+    rs=[(k,evaluate(k,data.get(k))) for k in CHECKS]
+    alerts=[(k,a) for k,a in rs if a[0] in ('Crítico','Atenção')]
+    incomplete=any(a[0] in ('Indisponível','Aguardando') for k,a in rs)
+    if alerts:
+        critical=any(a[0]=='Crítico' for k,a in alerts)
+        worst=next((a for k,a in alerts if a[0]=='Crítico'),alerts[0][1])
+        why='; '.join(k for k,a in alerts)+' precisam de verificação.'
+        if incomplete:why+=' Algumas consultas ficaram incompletas.'
+        return ('Crítico' if critical else 'Atenção','Ação prioritária necessária' if critical else 'Seu PC precisa de atenção',why,worst[2])
+    if incomplete:return 'Indisponível','Diagnóstico incompleto','Não foi possível verificar todos os indicadores.','Repita como administrador ou use testes complementares.'
+    return 'OK','Nenhum alerta relevante encontrado','Os indicadores consultados não apontaram problemas prioritários.','Mantenha backups; esta triagem não substitui testes físicos.'
+def display_status(s):
+    return {'Indisponível':'Não verificado','Aguardando':'Aguardando','OK':'Sem alerta','Atenção':'Atenção','Crítico':'Crítico'}.get(s,s)
+def event_title(name,e):
+    n=str(e.get('Id')); p=str(e.get('ProviderName','')).lower()
+    if name=='Desligamentos':return {'41':'Reinicialização após desligamento incorreto','6008':'Desligamento incorreto','1074':'Desligamento solicitado','1001':'Falha do sistema'}.get(n,'Evento de energia')
+    if name=='Erros de disco':
+        if p=='disk':return {'7':'Bloco defeituoso registrado','11':'Erro de controlador','51':'Erro durante operação de disco','153':'Operação de disco repetida','157':'Disco removido inesperadamente'}.get(n,'Erro ou aviso de disco')
+        if 'ntfs' in p and n=='55':return 'Possível corrupção do sistema de arquivos'
+        if n=='129':return 'Reinicialização do dispositivo de armazenamento'
+        return 'Evento de armazenamento'
+    if 'whea' in p:return 'Evento de hardware registrado'
+    return 'Erro do sistema' if str(e.get('Level')) in ('1','2') else 'Aviso do sistema'
 
 class App(tk.Tk):
     def __init__(self):
-        super().__init__(); self.title('PC Doctor | Advanced Diagnostics'); self.geometry('1100x720'); self.minsize(850,550); self.configure(bg=BG); self.data={}; self.q=queue.Queue(); self.busy=False; self.days=tk.StringVar(value='30'); self.current='Visão geral'
-        side=tk.Frame(self,bg=PANEL,width=220); side.pack(side='left',fill='y'); side.pack_propagate(False)
-        tk.Label(side,text='PC DOCTOR',font=('Segoe UI',19,'bold'),fg=BLUE,bg=PANEL).pack(pady=(30,2)); tk.Label(side,text='ADVANCED DIAGNOSTICS',fg=MUTED,bg=PANEL,font=('Segoe UI',9)).pack(pady=(0,28))
-        for name in ['Visão geral',*SCRIPTS]:
-            tk.Button(side,text=name,anchor='w',padx=18,pady=10,bg=PANEL,fg=TEXT,activebackground='#233346',activeforeground=BLUE,bd=0,font=('Segoe UI',11),command=lambda n=name:self.show(n)).pack(fill='x',padx=8)
-        tk.Label(side,text='v0.1 | Somente leitura',bg=PANEL,fg=MUTED).pack(side='bottom',pady=20)
-        main=tk.Frame(self,bg=BG); main.pack(side='left',fill='both',expand=True,padx=25,pady=25)
-        bar=tk.Frame(main,bg=BG); bar.pack(fill='x'); self.heading=tk.Label(bar,text='',bg=BG,fg=TEXT,font=('Segoe UI',24,'bold')); self.heading.pack(side='left')
-        tk.Button(bar,text='Exportar HTML',command=self.export,bg=PANEL,fg=TEXT,bd=0,padx=12,pady=8).pack(side='right',padx=4)
-        controls=tk.Frame(main,bg=BG); controls.pack(fill='x',pady=15); tk.Label(controls,text='Período de eventos (dias):',bg=BG,fg=MUTED).pack(side='left'); ttk.Combobox(controls,textvariable=self.days,values=['7','15','30','90'],state='readonly',width=5).pack(side='left',padx=8); self.scan=tk.Button(controls,text='Executar diagnóstico',command=self.start,bg=BLUE,fg=BG,bd=0,padx=15,pady=8,font=('Segoe UI',10,'bold')); self.scan.pack(side='right')
-        self.status=tk.Label(main,text='Pronto para coletar dados reais.',bg=BG,fg=MUTED,anchor='w'); self.status.pack(fill='x',pady=(0,8)); self.cards=tk.Frame(main,bg=BG); self.cards.pack(fill='x'); body=tk.Frame(main,bg=PANEL); body.pack(fill='both',expand=True,pady=(12,0)); scroll=tk.Scrollbar(body); scroll.pack(side='right',fill='y'); self.out=tk.Text(body,bg=PANEL,fg=TEXT,font=('Consolas',11),wrap='word',bd=0,padx=15,pady=15,yscrollcommand=scroll.set); self.out.pack(fill='both',expand=True); scroll.config(command=self.out.yview); self.show(self.current); self.after(100,self.poll)
+        super().__init__()
+        self.title('PC Doctor v'+VERSION+' | Advanced Diagnostics')
+        self.geometry('1120x740');self.minsize(900,600);self.configure(bg=BG)
+        self.data={};self.q=queue.Queue();self.busy=False;self.days=tk.StringVar(value='30');self.current='Visão geral';self.period=30;self.started=''
+        side=tk.Frame(self,bg=PANEL,width=208);side.pack(side='left',fill='y');side.pack_propagate(False)
+        tk.Label(side,text='PC DOCTOR',font=('Segoe UI',20,'bold'),fg=BLUE,bg=PANEL).pack(pady=(28,2))
+        tk.Label(side,text='ADVANCED DIAGNOSTICS',fg=MUTED,bg=PANEL,font=('Segoe UI',9)).pack(pady=(0,25))
+        self.nav={}
+        for n in ('Visão geral','Componentes','Hardware','Armazenamento','Desligamentos','Erros do Windows','Erros de disco'):
+            b=tk.Button(side,text=n,anchor='w',padx=16,pady=11,bg=PANEL,fg=TEXT,activebackground='#233346',activeforeground=BLUE,bd=0,font=('Segoe UI',11),command=lambda name=n:self.show(name),cursor='hand2')
+            b.pack(fill='x',padx=7,pady=2);self.nav[n]=b
+        tk.Label(side,text='v'+VERSION+' | Somente leitura',bg=PANEL,fg=MUTED).pack(side='bottom',pady=20)
+        main=tk.Frame(self,bg=BG);main.pack(side='left',fill='both',expand=True,padx=20,pady=18)
+        bar=tk.Frame(main,bg=BG);bar.pack(fill='x')
+        self.heading=tk.Label(bar,text='',bg=BG,fg=TEXT,font=('Segoe UI',23,'bold'));self.heading.pack(side='left')
+        self.button(bar,'Exportar relatório',self.export).pack(side='right',padx=(7,0))
+        self.button(bar,'Detalhes técnicos',self.details).pack(side='right')
+        ctr=tk.Frame(main,bg=BG);ctr.pack(fill='x',pady=(12,4))
+        tk.Label(ctr,text='Histórico (dias):',bg=BG,fg=MUTED).pack(side='left')
+        self.combo=ttk.Combobox(ctr,textvariable=self.days,values=['7','15','30','90'],state='readonly',width=5);self.combo.pack(side='left',padx=8)
+        self.scan=self.button(ctr,'Executar diagnóstico',self.start,True);self.scan.pack(side='right')
+        self.status=tk.Label(main,text='Pronto para diagnosticar.',bg=BG,fg=MUTED,anchor='w');self.status.pack(fill='x',pady=(4,8))
+        wrap=tk.Frame(main,bg=BG);wrap.pack(fill='both',expand=True)
+        self.canvas=tk.Canvas(wrap,bg=BG,bd=0,highlightthickness=0)
+        scroll=ttk.Scrollbar(wrap,orient='vertical',command=self.canvas.yview);scroll.pack(side='right',fill='y')
+        self.canvas.pack(side='left',fill='both',expand=True);self.canvas.configure(yscrollcommand=scroll.set)
+        self.page=tk.Frame(self.canvas,bg=BG);self.win=self.canvas.create_window((0,0),window=self.page,anchor='nw')
+        self.canvas.bind('<Configure>',self.resize);self.page.bind('<Configure>',lambda e:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.bind_all('<MouseWheel>',self.wheel)
+        self.show(self.current);self.after(100,self.poll)
+    def button(self,parent,text,cmd,primary=False):
+        return tk.Button(parent,text=text,command=cmd,bg=BLUE if primary else PANEL,fg=BG if primary else TEXT,bd=0,padx=12,pady=8,font=('Segoe UI',10,'bold'),cursor='hand2')
+    def resize(self,e):
+        self.canvas.itemconfigure(self.win,width=e.width)
+        def update(w):
+            if hasattr(w,'ratio'):w.config(wraplength=max(150,int(e.width*w.ratio)-38))
+            for c in w.winfo_children():update(c)
+        update(self.page)
+    def wheel(self,e):
+        if not isinstance(e.widget,tk.Text):self.canvas.yview_scroll(-int(e.delta/120),'units')
+    def label(self,p,t,size=11,color=TEXT,bold=False,ratio=1,bg=PANEL):
+        l=tk.Label(p,text=t,bg=bg,fg=color,font=('Segoe UI',size,'bold' if bold else 'normal'),anchor='w',justify='left',wraplength=max(150,int(max(self.canvas.winfo_width(),640)*ratio)-38))
+        l.ratio=ratio;l.pack(fill='x',pady=2);return l
+    def panel(self,p):
+        return tk.Frame(p,bg=PANEL,highlightthickness=1,highlightbackground='#283446',padx=13,pady=10)
+    def hero(self,state,title,why,action):
+        f=self.panel(self.page);f.pack(fill='x',pady=(0,9))
+        self.label(f,display_status(state).upper(),10,COLORS[state],True)
+        self.label(f,title,21,COLORS[state],True)
+        self.label(f,why,11)
+        if action:self.label(f,'O que fazer: '+action,11,TEXT,True)
+    def card(self,title,main,fields):
+        f=self.panel(self.page);f.pack(fill='x',pady=4)
+        self.label(f,title,10,BLUE,True);self.label(f,main,16,TEXT,True)
+        for k,v in fields:self.label(f,k+': '+str(v),11,MUTED)
+        return f
     def show(self,name):
-        self.current=name; self.heading.config(text=name)
-        for w in self.cards.winfo_children(): w.destroy()
+        self.current=name;self.heading.config(text=name)
+        for key,b in self.nav.items():b.config(bg='#233346' if key==name else PANEL,fg=BLUE if key==name else TEXT)
+        for w in self.page.winfo_children():w.destroy()
+        self.canvas.yview_moveto(0)
         if name=='Visão geral':
-            for i,(label,key) in enumerate([('Hardware','Hardware'),('Discos','Armazenamento'),('Desligamentos','Desligamentos'),('Eventos de disco','Erros de disco')]):
-                item=self.data.get(key); val='—' if item is None else ('Falha' if not item['ok'] else str(len(item['value'])) if isinstance(item['value'],list) else str(len(item['value'].get('Discos',[]))) if key=='Armazenamento' else 'Coletado'); f=tk.Frame(self.cards,bg=PANEL); f.grid(row=i//2,column=i%2,sticky='ew',padx=4,pady=4); self.cards.columnconfigure(i%2,weight=1); tk.Label(f,text=label,bg=PANEL,fg=MUTED,font=('Segoe UI',10)).pack(anchor='w',padx=12,pady=(10,0)); tk.Label(f,text=val,bg=PANEL,fg=BLUE,font=('Segoe UI',20,'bold')).pack(anchor='w',padx=12,pady=(0,10))
-            s='Diagnóstico inicial — não substitui testes físicos.\n\n'; s+='Eventos limitados a até 300 registros por consulta; 41 e 6008 podem descrever a mesma ocorrência.\nDados SMART indisponíveis não significam disco saudável.\n\n'; s+='\n'.join(k+': '+('Coletado' if v['ok'] else 'Falha: '+str(v['value'])) for k,v in self.data.items())
+            self.hero(*summary(self.data,self.busy))
+            grid=tk.Frame(self.page,bg=BG);grid.pack(fill='x')
+            for i,key in enumerate(CHECKS):
+                state,msg,advice=evaluate(key,self.data.get(key))
+                f=self.panel(grid);f.grid(row=i//2,column=i%2,sticky='nsew',padx=4,pady=4)
+                self.label(f,key,11,TEXT,True,.5);self.label(f,display_status(state),17,COLORS[state],True,.5)
+                self.label(f,msg,10,MUTED,False,.5)
+                self.button(f,'Ver detalhes',lambda n=key:self.show(n)).pack(anchor='w',pady=(5,0))
+            for i in range(2):grid.columnconfigure(i,weight=1,uniform='check')
+            self.label(self.page,'Triagem inicial • Os registros consultados não substituem testes físicos.',10,MUTED,bg=BG)
+            return
+        item=self.data.get(name);state,msg,advice=evaluate(name,item)
+        self.hero(state,('Inventário de peças' if name=='Componentes' else 'Resultado da verificação'),msg,advice)
+        if not item or not item['ok']:return
+        v=item['value']
+        if name=='Componentes':
+            for k,group in NAMES.items():
+                devices=rows((v or {}).get(k))
+                if not devices:self.card(group,'Não identificado',[])
+                for i,d in enumerate(devices,1):
+                    main,fields=card_data(k,d);self.card(group+(' '+str(i) if len(devices)>1 else ''),main,fields)
+        elif name=='Hardware':
+            self.card('SISTEMA OPERACIONAL',clean(v.get('Windows')),[('Computador',clean(v.get('Computador'))),('Última inicialização',clean(v.get('UltimaInicializacao')))])
+            f=self.card('MEMÓRIA RAM',metric(v.get('RAM_GB'),'GiB')+' instalados',[('Disponível',metric(v.get('RAM_Livre_GB'),'GiB'))])
+            total=number(v.get('RAM_GB'));free=number(v.get('RAM_Livre_GB'))
+            if total and free is not None:self.meter(f,(total-free)/total*100,'Memória em uso')
+            self.card('PROCESSADOR',clean(v.get('CPU')),[])
+            self.card('PLACA-MÃE',clean(v.get('PlacaMae')),[('BIOS',clean(v.get('BIOS')))])
+            self.button(self.page,'Ver marcas e modelos',lambda:self.show('Componentes')).pack(anchor='w',pady=5)
+        elif name=='Armazenamento':
+            for i,d in enumerate(rows(v.get('Discos')),1):
+                st,why,act=evaluate(name,{'ok':True,'value':{'Discos':[d]}})
+                f=self.card('DISCO '+str(i)+' • '+clean(d.get('Tipo')),clean(d.get('Modelo')),[('Capacidade',metric(d.get('Capacidade_GB'),'GiB')),('Interface',clean(d.get('Barramento'))),('Temperatura',metric(d.get('Temperatura'),'°C') if (number(d.get('Temperatura')) or 0)>0 else 'Não informado'),('Horas de uso',metric(d.get('HorasLigado'),'h'))])
+                self.label(f,display_status(st)+' — '+why,12,COLORS[st],True)
+                self.label(f,act,11)
+                self.label(f,'Desgaste informado: '+metric(d.get('DesgastePercentual'),'%'),11,MUTED)
+                self.label(f,'Erros não corrigidos: leitura '+metric(d.get('ErrosLeituraNaoCorrigidos'))+' / gravação '+metric(d.get('ErrosGravacaoNaoCorrigidos')),10,MUTED)
+            for d in rows(v.get('Volumes')):
+                f=self.card('UNIDADE '+clean(d.get('DeviceID')),metric(d.get('Livre_GB'),'GiB')+' livres',[('Capacidade',metric(d.get('Total_GB'),'GiB'))])
+                total=number(d.get('Total_GB'));free=number(d.get('Livre_GB'))
+                if total and free is not None:self.meter(f,(total-free)/total*100,'Espaço utilizado')
         else:
-            item=self.data.get(name); s='Execute o diagnóstico para consultar este módulo.' if item is None else pretty(item['value']) if item['ok'] else 'Consulta indisponível: '+str(item['value'])
-        self.out.config(state='normal'); self.out.delete('1.0','end'); self.out.insert('1.0',s); self.out.config(state='disabled')
+            groups={}
+            for e in rows(v):
+                key=(event_title(name,e),str(e.get('Id')),str(e.get('ProviderName')))
+                groups.setdefault(key,[]).append(e)
+            if name=='Desligamentos':
+                self.label(self.page,'Os códigos 41 e 6008 podem se referir ao mesmo desligamento. A causa precisa de investigação.',10,MUTED,bg=BG)
+            for (title,code,p),ev in sorted(groups.items(),key=lambda k:-len(k[1]))[:25]:
+                self.card(title,str(len(ev))+' registro(s)',[('Mais recente',clean(ev[0].get('Data'))),('Código',code)])
+            if len(groups)>25:self.label(self.page,'Mais registros disponíveis nos detalhes técnicos.',10,MUTED,bg=BG)
+    def meter(self,f,pct,title):
+        pct=max(0,min(100,pct))
+        self.label(f,title+': '+str(round(pct))+'%',10,MUTED)
+        ttk.Progressbar(f,maximum=100,value=pct).pack(fill='x',pady=4)
     def start(self):
         if self.busy:return
-        self.busy=True; self.data={}; self.scan.config(state='disabled'); days=int(self.days.get()); self.period=days; self.started=datetime.datetime.now().isoformat(timespec='seconds'); self.show(self.current)
-        def run():
-            for name,script in SCRIPTS.items():
-                self.q.put(('status',name))
-                try: item={'ok':True,'value':ps(script.replace('DAYS',str(days)))}
-                except Exception as e: item={'ok':False,'value':str(e)}
+        self.busy=True;self.data={};self.period=int(self.days.get());self.started=datetime.datetime.now().isoformat(timespec='seconds')
+        self.scan.config(state='disabled');self.combo.config(state='disabled');self.show('Visão geral')
+        def worker():
+            for i,(name,script) in enumerate(SCRIPTS.items(),1):
+                self.q.put(('status',f'Verificando {name} ({i}/{len(SCRIPTS)})...'))
+                try:item={'ok':True,'value':ps(script.replace('DAYS',str(self.period)))}
+                except Exception as e:item={'ok':False,'value':str(e)}
                 self.q.put(('data',name,item))
             self.q.put(('done',))
-        threading.Thread(target=run,daemon=True).start()
+        threading.Thread(target=worker,daemon=True).start()
     def poll(self):
         try:
             while True:
-                msg=self.q.get_nowait()
-                if msg[0]=='status': self.status.config(text='Consultando: '+msg[1])
-                elif msg[0]=='data': self.data[msg[1]]=msg[2]; self.show(self.current)
-                else: self.busy=False; self.scan.config(state='normal'); self.status.config(text='Coleta concluída. Consulte os módulos e eventuais limitações.')
-        except queue.Empty: pass
+                m=self.q.get_nowait()
+                if m[0]=='status':self.status.config(text=m[1])
+                elif m[0]=='data':self.data[m[1]]=m[2];self.show(self.current)
+                else:
+                    self.busy=False;self.scan.config(state='normal');self.combo.config(state='readonly')
+                    self.status.config(text='Diagnóstico concluído • histórico de '+str(self.period)+' dias');self.show(self.current)
+        except queue.Empty:pass
         self.after(100,self.poll)
+    def details(self):
+        if not self.data:messagebox.showinfo('PC Doctor','Execute um diagnóstico primeiro.');return
+        w=tk.Toplevel(self);w.title('PC Doctor • Detalhes técnicos');w.geometry('850x600')
+        scroll=ttk.Scrollbar(w);scroll.pack(side='right',fill='y')
+        t=tk.Text(w,bg=PANEL,fg=TEXT,font=('Consolas',11),wrap='word',yscrollcommand=scroll.set);t.pack(fill='both',expand=True)
+        scroll.config(command=t.yview)
+        selected=self.data if self.current=='Visão geral' else {self.current:self.data.get(self.current)}
+        t.insert('1.0',pretty(selected));t.config(state='disabled')
     def export(self):
-        if self.busy or not self.data: messagebox.showinfo('PC Doctor','Conclua um diagnóstico primeiro.'); return
-        path=filedialog.asksaveasfilename(defaultextension='.html',filetypes=[('Relatório HTML','*.html')]);
+        if self.busy or not self.data:messagebox.showinfo('PC Doctor','Conclua o diagnóstico primeiro.');return
+        path=filedialog.asksaveasfilename(defaultextension='.html',filetypes=[('Relatório HTML','*.html')])
         if not path:return
+        esc=html.escape
+        state,title,why,act=summary(self.data)
+        doc='<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>PC Doctor</title><style>body{background:#090c12;color:#edf3fa;font:16px Segoe UI,sans-serif;max-width:900px;margin:30px auto;padding:20px}section,pre{background:#151b25;padding:15px;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>PC Doctor v'+VERSION+'</h1><p>'+esc(self.started)+' | Histórico: '+str(self.period)+' dias</p><section><h2>'+esc(title)+'</h2><p>'+esc(why)+'</p><b>'+esc(act)+'</b></section>'
+        for k in SCRIPTS:
+            st,msg,advice=evaluate(k,self.data.get(k))
+            doc+='<h2>'+esc(k)+' — '+esc(display_status(st))+'</h2><p>'+esc(msg)+' '+esc(advice)+'</p>'
+            doc+='<details><summary>Dados técnicos</summary><pre>'+esc(pretty(self.data.get(k)))+'</pre></details>'
         try:
-            content='<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>PC Doctor</title><style>body{background:#090c12;color:#e5edf6;font:16px Segoe UI,sans-serif;max-width:1000px;margin:40px auto;padding:20px}h1,h2{color:#39bdf8}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#151b25;padding:20px}</style><h1>PC Doctor — Relatório técnico</h1><p>'+html.escape(self.started)+f' | Período: {self.period} dias</p><p>Diagnóstico inicial; até 300 eventos por consulta. Dados ausentes não comprovam saúde.</p>'
-            for name,item in self.data.items(): content+='<h2>'+html.escape(name)+'</h2><pre>'+html.escape(('' if item['ok'] else 'Falha: ')+pretty(item['value']))+'</pre>'
-            with open(path,'w',encoding='utf-8') as f:f.write(content+'</html>')
+            with open(path,'w',encoding='utf-8') as f:f.write(doc+'</html>')
             messagebox.showinfo('PC Doctor','Relatório salvo.')
         except OSError as e:messagebox.showerror('PC Doctor',str(e))
 
-if __name__=='__main__': App().mainloop()
+def self_test():
+    import ast
+    from pathlib import Path
+    tree=ast.parse(Path(__file__).read_text(encoding='utf-8'))
+    assert sum(isinstance(n,ast.ClassDef) and n.name=='App' for n in tree.body)==1
+    assert set(SCRIPTS)=={'Hardware','Componentes','Armazenamento','Desligamentos','Erros do Windows','Erros de disco'}
+    assert evaluate('Erros de disco',{'ok':False,'value':'falha'})[0]=='Indisponível'
+    assert evaluate('Erros de disco',{'ok':True,'value':[{'Id':7,'ProviderName':'disk'}]})[0]=='Crítico'
+    assert evaluate('Desligamentos',{'ok':True,'value':[{'Id':1074}]})[0]=='OK'
+    assert evaluate('Desligamentos',{'ok':True,'value':[{'Id':41}]})[0]=='Atenção'
+    assert evaluate('Armazenamento',{'ok':True,'value':{'Discos':[{'Estado':'Healthy'}]}})[0]=='Indisponível'
+    assert clean('0000')=='Não informado'
+    assert summary({},True)[0]=='Aguardando'
+    if platform.system()=='Windows':
+        for name,script in SCRIPTS.items():
+            encoded=base64.b64encode(script.replace('DAYS','30').encode('utf-16-le')).decode('ascii')
+            check="$s=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('"+encoded+"')); $t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($s,[ref]$t,[ref]$e); if($e.Count){$e | Out-String | Write-Error; exit 1}"
+            p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',check],capture_output=True,text=True,timeout=30)
+            assert p.returncode==0,(name,p.stderr)
+    print('Self-test OK')
+
+if __name__=='__main__':
+    if '--self-test' in sys.argv:self_test()
+    else:App().mainloop()
