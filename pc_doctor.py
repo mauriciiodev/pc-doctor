@@ -1,5 +1,7 @@
 import tkinter as tk
 import smart_probe
+import client_report
+import webbrowser
 from tkinter import ttk, filedialog, messagebox
 import subprocess, json, threading, queue, platform, datetime, html, sys, base64
 
@@ -111,7 +113,7 @@ def inventory(v):
         output.append('')
     return '\n'.join(output)
 
-VERSION='0.4'
+VERSION='0.5'
 CHECKS=('Armazenamento','Desligamentos','Erros do Windows','Erros de disco')
 NAMES={'Processadores':'PROCESSADOR','Memorias':'MEMÓRIA RAM','PlacasDeVideo':'PLACA DE VÍDEO','PlacasMae':'PLACA-MÃE','Discos':'HD / SSD'}
 def clean(v):
@@ -171,12 +173,13 @@ class App(tk.Tk):
         main=tk.Frame(self,bg=BG);main.pack(side='left',fill='both',expand=True,padx=20,pady=18)
         bar=tk.Frame(main,bg=BG);bar.pack(fill='x')
         self.heading=tk.Label(bar,text='',bg=BG,fg=TEXT,font=('Segoe UI',23,'bold'));self.heading.pack(side='left')
-        self.button(bar,'Exportar relatório',self.export).pack(side='right',padx=(7,0))
+        self.button(bar,'Relatório técnico',self.export).pack(side='right',padx=(7,0))
         self.button(bar,'Detalhes técnicos',self.details).pack(side='right')
         ctr=tk.Frame(main,bg=BG);ctr.pack(fill='x',pady=(12,4))
         tk.Label(ctr,text='Histórico (dias):',bg=BG,fg=MUTED).pack(side='left')
         self.combo=ttk.Combobox(ctr,textvariable=self.days,values=['7','15','30','90'],state='readonly',width=5);self.combo.pack(side='left',padx=8)
         self.scan=self.button(ctr,'Executar diagnóstico',self.start,True);self.scan.pack(side='right')
+        self.button(ctr,'Relatório para cliente',self.export_client).pack(side='right',padx=(0,8))
         self.status=tk.Label(main,text='Pronto para diagnosticar.',bg=BG,fg=MUTED,anchor='w');self.status.pack(fill='x',pady=(4,8))
         wrap=tk.Frame(main,bg=BG);wrap.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(wrap,bg=BG,bd=0,highlightthickness=0)
@@ -336,6 +339,43 @@ class App(tk.Tk):
         scroll.config(command=t.yview)
         selected=self.data if self.current=='Visão geral' else {self.current:self.data.get(self.current)}
         t.insert('1.0',pretty(selected));t.config(state='disabled')
+    def export_client(self):
+        if self.busy or not self.data:
+            messagebox.showinfo('PC Doctor','Conclua o diagnóstico antes de gerar o relatório para o cliente.')
+            return
+        dlg=tk.Toplevel(self);dlg.title('Relatório para cliente');dlg.configure(bg=BG);dlg.resizable(False,False)
+        dlg.transient(self);dlg.grab_set()
+        panel=tk.Frame(dlg,bg=BG,padx=22,pady=18);panel.pack(fill='both',expand=True)
+        tk.Label(panel,text='Relatório de atendimento',bg=BG,fg=TEXT,font=('Segoe UI',17,'bold')).pack(anchor='w')
+        tk.Label(panel,text='Preencha os dados opcionais ou gere o relatório sem identificação.',bg=BG,fg=MUTED,font=('Segoe UI',10),wraplength=400,justify='left').pack(anchor='w',pady=(3,14))
+        fields=[]
+        for label in ('Nome do cliente','Responsável técnico','Nº do atendimento'):
+            tk.Label(panel,text=label,bg=BG,fg=TEXT,anchor='w').pack(fill='x',pady=(6,3))
+            entry=tk.Entry(panel,bg=PANEL,fg=TEXT,insertbackground=TEXT,relief='flat',font=('Segoe UI',11))
+            entry.pack(fill='x',ipady=6);fields.append(entry)
+        tk.Label(panel,text='Sem números de série, nomes do computador ou registros técnicos brutos.',bg=BG,fg=MUTED,wraplength=400,justify='left').pack(anchor='w',pady=12)
+        controls=tk.Frame(panel,bg=BG);controls.pack(fill='x')
+        def save():
+            path=filedialog.asksaveasfilename(parent=dlg,title='Salvar relatório para cliente',initialfile='PCDoctor-Relatorio-Cliente.html',defaultextension='.html',filetypes=[('Relatório HTML','*.html')])
+            if not path:return
+            try:
+                from pathlib import Path
+                doc=client_report.build_report(self.data,evaluate,summary,self.started,self.period,*(e.get() for e in fields))
+                target=Path(path).resolve()
+                target.write_text(doc,encoding='utf-8')
+            except (OSError,ValueError) as exc:
+                messagebox.showerror('PC Doctor','Não foi possível salvar o relatório: '+str(exc),parent=dlg)
+                return
+            dlg.destroy()
+            try:
+                opened=webbrowser.open(target.as_uri())
+            except Exception:
+                opened=False
+            messagebox.showinfo('PC Doctor','Relatório para cliente salvo.'+(' Use Imprimir / Salvar PDF no navegador.' if opened else ' Abra o arquivo HTML salvo no navegador para imprimir ou salvar em PDF.'),parent=self)
+        self.button(controls,'Gerar relatório',save,True).pack(side='right')
+        self.button(controls,'Cancelar',dlg.destroy).pack(side='right',padx=8)
+        fields[0].focus_set()
+        dlg.bind('<Escape>',lambda e:dlg.destroy())
     def export(self):
         if self.busy or not self.data:messagebox.showinfo('PC Doctor','Conclua o diagnóstico primeiro.');return
         path=filedialog.asksaveasfilename(defaultextension='.html',filetypes=[('Relatório HTML','*.html')])
@@ -364,6 +404,7 @@ def self_test():
     assert evaluate('Desligamentos',{'ok':True,'value':[{'Id':41}]})[0]=='Atenção'
     assert evaluate('Armazenamento',{'ok':True,'value':{'Discos':[{'Estado':'Healthy'}]}})[0]=='Indisponível'
     smart_probe.self_test()
+    client_report.self_test()
     assert low_space({'Total_GB':223.57,'Livre_GB':17.75})
     assert evaluate('Armazenamento',{'ok':True,'value':{'Discos':[{'Estado':'Healthy','SMART':{'EstadoSMART':'OK'}}]}})[0]=='OK'
     assert clean('0000')=='Não informado'
