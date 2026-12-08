@@ -14,11 +14,40 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install pyinstaller
-      - run: python -m py_compile pc_doctor.py
+      - run: python -m py_compile pc_doctor.py smart_probe.py
       - run: python pc_doctor.py --self-test
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PCDoctor pc_doctor.py
+      - name: Fetch and verify upstream smartmontools 7.5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_5'
+          New-Item -ItemType Directory -Force vendor, upstream | Out-Null
+          Invoke-WebRequest "$base/smartmontools-7.5.win32-setup.exe" -OutFile upstream/setup.exe
+          if ((Get-FileHash upstream/setup.exe -Algorithm SHA256).Hash.ToLower() -ne '896337fcc253220614cf8cdbd5cf2321c5aa326a37a04160a672a281e6104c70') { throw 'Unexpected installer SHA256' }
+          Invoke-WebRequest "$base/smartmontools-7.5.tar.gz" -OutFile upstream/smartmontools-7.5.tar.gz
+          if ((Get-FileHash upstream/smartmontools-7.5.tar.gz -Algorithm SHA256).Hash.ToLower() -ne '690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e') { throw 'Unexpected source SHA256' }
+          & "$env:ProgramFiles/7-Zip/7z.exe" x upstream/setup.exe '-oupstream/extracted' -y
+          if ($LASTEXITCODE -ne 0) { throw 'Installer extraction failed' }
+          $smart = Get-ChildItem upstream/extracted -Recurse -File -Filter smartctl.exe | Sort-Object @{Expression={if ($_.FullName -match 'bin64') {0} else {1}}} | Select-Object -First 1
+          $db = Get-ChildItem upstream/extracted -Recurse -File -Filter drivedb.h | Select-Object -First 1
+          $license = Get-ChildItem upstream/extracted -Recurse -File -Filter COPYING.txt | Select-Object -First 1
+          if (!$smart -or !$db -or !$license) { throw 'Expected smartmontools files missing' }
+          Copy-Item $smart.FullName vendor/smartctl.exe
+          Copy-Item $db.FullName vendor/drivedb.h
+          Copy-Item $license.FullName vendor/COPYING.txt
+          & ./vendor/smartctl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'smartctl executable cannot run' }
+      - name: Package portable executable
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PCDoctor --add-binary "vendor/smartctl.exe:smarttools" --add-data "vendor/drivedb.h:smarttools" pc_doctor.py
+      - name: Include upstream source and license
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/third-party | Out-Null
+          Copy-Item vendor/COPYING.txt dist/third-party/SMARTMONTOOLS-COPYING.txt
+          Copy-Item upstream/smartmontools-7.5.tar.gz dist/third-party/
+          'smartmontools 7.5 (GPL); unmodified upstream smartctl and drive database. https://github.com/smartmontools/smartmontools/releases/tag/RELEASE_7_5' | Set-Content dist/third-party/NOTICE.txt
       - uses: actions/upload-artifact@v4
         with:
           name: PCDoctor-Windows
-          path: dist/PCDoctor.exe
+          path: dist/
           if-no-files-found: error
